@@ -29,7 +29,7 @@ from .board import BoardRequest, build_board
 from .frames import FramesRequest, build_frames, to_b64
 from .models import RenderRequest
 from .render import Downloader, RenderError, ffmpeg_version, probe, render
-from .scenes import ScenesRequest, build_windows, detect_cuts
+from .scenes import ScenesRequest, run_scenes
 
 API_KEY = os.getenv("RENDER_API_KEY", "")
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -155,7 +155,7 @@ async def startup():
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "version": "2026-11-18.3", "ffmpeg": ffmpeg_version(), "queue": queue.qsize(), "workers": WORKERS}
+    return {"ok": True, "version": "2026-11-30.1", "ffmpeg": ffmpeg_version(), "queue": queue.qsize(), "workers": WORKERS}
 
 
 @app.post("/render", dependencies=[Depends(auth)])
@@ -247,9 +247,7 @@ async def scenes(req: ScenesRequest):
         path = await asyncio.to_thread(dl.get, req.url)
         info = await asyncio.to_thread(probe, path)
         dur = float(info.get("duration") or 0)
-        cuts = await asyncio.to_thread(detect_cuts, path, req.threshold)
-        wins = build_windows(cuts, dur, req.min_len, req.margin)
-        return {"duration": round(dur, 2), "cuts": cuts, "windows": wins}
+        return await asyncio.to_thread(run_scenes, path, dur, req)
     except RenderError as e:
         raise HTTPException(400, str(e))
     finally:

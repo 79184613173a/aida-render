@@ -24,7 +24,7 @@ n8n отдаёт таймлайн JSON, сервис собирает mp4 чер
 | POST | `/render` | ставит рендер в очередь → `{job_id, status_url, total_duration}` |
 | GET | `/jobs/{id}` | статус: `queued` / `rendering` / `done` / `error`, `url`, `thumb_url`, `duration`, `scene_starts` |
 | GET | `/files/{id}.mp4` | готовый ролик (и `{id}.jpg` — обложка) |
-| POST | `/scenes` | `{url, threshold?, min_len?, margin?}` → `cuts` (секунды склеек) и `windows` (чистые окна `a`–`b` внутри одного плана) |
+| POST | `/scenes` | `{url, threshold?, min_len?, margin?, min_ssim?, score_keep?}` → `cuts` и `windows`. `min_ssim` опционален (обратная совместимость): если задан, детектор идёт с `min(threshold, 0.12)` и оставляет срез при `score>=score_keep` (по умолч. 0.20) или `score>=0.12` и SSIM соседних кадров `< min_ssim`. В ответе тогда ещё `cuts_meta`. |
 | POST | `/audio/concat` | `{urls[], gap?, lufs?}` → склеенный mp3 (loudnorm на каждый блок, паузы `gap`), `url`, `duration`, `parts[{n,start,end,dur}]` |
 | POST | `/probe` | `{url}` → длительность и параметры файла (например, сколько длится озвучка) |
 
