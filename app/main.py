@@ -46,6 +46,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("aida-render")
 app = FastAPI(title="AiДа Render", version="1.0.0")
 queue: "asyncio.Queue[str]" = asyncio.Queue()
+# /scenes, /frames, /probe гоняют ffmpeg через to_thread. WORKERS ограничивает только /render,
+# поэтому без этого семафора пачка запросов поднимает неограниченно много ffmpeg. Два сразу, остальные ждут.
+ANALYZE_LIMIT = asyncio.Semaphore(2)
 
 
 def auth(x_api_key: Optional[str] = Header(default=None)):
@@ -155,7 +158,7 @@ async def startup():
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "version": "2026-11-30.1", "ffmpeg": ffmpeg_version(), "queue": queue.qsize(), "workers": WORKERS}
+    return {"ok": True, "version": "2026-12-03.1", "ffmpeg": ffmpeg_version(), "queue": queue.qsize(), "workers": WORKERS}
 
 
 @app.post("/render", dependencies=[Depends(auth)])
@@ -199,22 +202,23 @@ async def storyboard(req: BoardRequest):
 @app.post("/frames", dependencies=[Depends(auth)])
 async def frames(req: FramesRequest):
     """Кадры видео сеткой с разметкой 10% — для агента, который ищет на рефе титры и логотипы."""
-    work = WORK / f"frames_{uuid.uuid4().hex}"
-    dl = Downloader(work)
-    try:
-        path = await asyncio.to_thread(dl.get, req.url)
-        info = await asyncio.to_thread(probe, path)
-        res = await asyncio.to_thread(build_frames, req, path, float(info.get("duration") or 0) or 1.0)
-        name = f"frames_{uuid.uuid4().hex}.jpg"
-        (OUT / name).write_bytes(res["data"])
-        return {"url": f"{BASE_URL}/files/{name}", "b64": to_b64(res["data"]), "media_type": "image/jpeg",
-                "times": res["times"], "columns": res["columns"], "cell": res["cell"],
-                "duration": round(float(info.get("duration") or 0), 2)}
-    except RenderError as e:
-        raise HTTPException(400, str(e))
-    finally:
-        dl.close()
-        shutil.rmtree(work, ignore_errors=True)
+    async with ANALYZE_LIMIT:
+        work = WORK / f"frames_{uuid.uuid4().hex}"
+        dl = Downloader(work)
+        try:
+            path = await asyncio.to_thread(dl.get, req.url)
+            info = await asyncio.to_thread(probe, path)
+            res = await asyncio.to_thread(build_frames, req, path, float(info.get("duration") or 0) or 1.0)
+            name = f"frames_{uuid.uuid4().hex}.jpg"
+            (OUT / name).write_bytes(res["data"])
+            return {"url": f"{BASE_URL}/files/{name}", "b64": to_b64(res["data"]), "media_type": "image/jpeg",
+                    "times": res["times"], "columns": res["columns"], "cell": res["cell"],
+                    "duration": round(float(info.get("duration") or 0), 2)}
+        except RenderError as e:
+            raise HTTPException(400, str(e))
+        finally:
+            dl.close()
+            shutil.rmtree(work, ignore_errors=True)
 
 
 @app.post("/audio/concat", dependencies=[Depends(auth)])
@@ -241,18 +245,19 @@ async def audio_concat(req: AudioConcatRequest):
 @app.post("/scenes", dependencies=[Depends(auth)])
 async def scenes(req: ScenesRequest):
     """Склейки в видео и чистые окна внутри одного плана: из них монтажёр берёт куски рефа."""
-    work = WORK / f"scenes_{uuid.uuid4().hex}"
-    dl = Downloader(work)
-    try:
-        path = await asyncio.to_thread(dl.get, req.url)
-        info = await asyncio.to_thread(probe, path)
-        dur = float(info.get("duration") or 0)
-        return await asyncio.to_thread(run_scenes, path, dur, req)
-    except RenderError as e:
-        raise HTTPException(400, str(e))
-    finally:
-        dl.close()
-        shutil.rmtree(work, ignore_errors=True)
+    async with ANALYZE_LIMIT:
+        work = WORK / f"scenes_{uuid.uuid4().hex}"
+        dl = Downloader(work)
+        try:
+            path = await asyncio.to_thread(dl.get, req.url)
+            info = await asyncio.to_thread(probe, path)
+            dur = float(info.get("duration") or 0)
+            return await asyncio.to_thread(run_scenes, path, dur, req)
+        except RenderError as e:
+            raise HTTPException(400, str(e))
+        finally:
+            dl.close()
+            shutil.rmtree(work, ignore_errors=True)
 
 
 class ProbeRequest(BaseModel):
@@ -261,13 +266,14 @@ class ProbeRequest(BaseModel):
 
 @app.post("/probe", dependencies=[Depends(auth)])
 async def probe_url(body: ProbeRequest):
-    work = WORK / f"probe_{uuid.uuid4().hex}"
-    dl = Downloader(work)
-    try:
-        path = await asyncio.to_thread(dl.get, body.url)
-        return await asyncio.to_thread(probe, path)
-    except RenderError as e:
-        raise HTTPException(400, str(e))
-    finally:
-        dl.close()
-        shutil.rmtree(work, ignore_errors=True)
+    async with ANALYZE_LIMIT:
+        work = WORK / f"probe_{uuid.uuid4().hex}"
+        dl = Downloader(work)
+        try:
+            path = await asyncio.to_thread(dl.get, body.url)
+            return await asyncio.to_thread(probe, path)
+        except RenderError as e:
+            raise HTTPException(400, str(e))
+        finally:
+            dl.close()
+            shutil.rmtree(work, ignore_errors=True)
