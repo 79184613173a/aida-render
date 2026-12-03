@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 class Scene(BaseModel):
     src: str                                   # URL видео или картинки
     type: Literal["auto", "video", "image"] = "auto"
-    duration: float = Field(gt=0, le=60)       # сколько сцена висит на таймлайне, сек
+    duration: float = Field(gt=0, le=180)      # сколько сцена висит на таймлайне, сек
     trim_start: float = 0                      # с какой секунды брать видео
     fit: Literal["cover", "blur"] = "cover"    # cover — обрезать под 9:16, blur — вписать на размытый фон
     kenburns: Literal["none", "in", "out", "left", "right"] = "in"   # только для картинок
