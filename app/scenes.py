@@ -68,14 +68,25 @@ def detect_cuts_scored(src: str, threshold: float) -> List[Tuple[float, float]]:
     return sorted(out, key=lambda x: x[0])
 
 
+def _read_png(path: str) -> Optional[Image.Image]:
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return None
+        with Image.open(path) as im:
+            return im.convert("RGB")
+    except Exception:
+        return None
+
+
 def _grab(src: str, t: float, w: int = 160) -> Optional[Image.Image]:
-    """Точный кадр: -ss после -i, без прыжка по keyframe.
+    """Один кадр. -ss до -i: в ffmpeg 5+ это точный seek, без декодирования с нуля.
 
     Шесть знаков: .4f округляет t-1/30 (1.9666…) до 1.9667 и попадает уже в кадр склейки.
     """
     r = subprocess.run(
         [
-            "ffmpeg", "-v", "error", "-i", src, "-ss", f"{max(0.0, t):.6f}",
+            "ffmpeg", "-v", "error",
+            "-ss", f"{max(0.0, t):.6f}", "-i", src,
             "-frames:v", "1", "-vf", f"scale={w}:-1",
             "-f", "image2pipe", "-vcodec", "png", "-",
         ],
@@ -87,6 +98,44 @@ def _grab(src: str, t: float, w: int = 160) -> Optional[Image.Image]:
         return Image.open(io.BytesIO(r.stdout)).convert("RGB")
     except Exception:
         return None
+
+
+def _grab_pair(src: str, t0: float, t1: float, w: int = 160) -> Tuple[Optional[Image.Image], Optional[Image.Image]]:
+    """Оба кадра одним ffmpeg: input-seek на ранний штамп и второй выход на поздний.
+
+    Штампы те же, что у двух отдельных _grab (шесть знаков). -frames:v 2 здесь
+    не годится: это следующий кадр, а не кадр на t1, если шаг кадра не равен dt.
+    """
+    s0 = f"{max(0.0, t0):.6f}"
+    s1 = f"{max(0.0, t1):.6f}"
+    swapped = False
+    if float(s1) < float(s0):
+        s0, s1 = s1, s0
+        swapped = True
+    gap = f"{max(0.0, float(s1) - float(s0)):.6f}"
+    im0: Optional[Image.Image] = None
+    im1: Optional[Image.Image] = None
+    with tempfile.TemporaryDirectory(prefix="ssim_") as td:
+        a = os.path.join(td, "a.png")
+        b = os.path.join(td, "b.png")
+        r = subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", s0, "-i", src,
+                "-map", "0:v:0", "-frames:v", "1", "-vf", f"scale={w}:-1", a,
+                "-map", "0:v:0", "-ss", gap, "-frames:v", "1", "-vf", f"scale={w}:-1", b,
+            ],
+            capture_output=True, timeout=60,
+        )
+        if r.returncode == 0:
+            im0, im1 = _read_png(a), _read_png(b)
+    if im0 is None:
+        im0 = _grab(src, float(s0), w)
+    if im1 is None:
+        im1 = _grab(src, float(s1), w)
+    if swapped:
+        im0, im1 = im1, im0
+    return im0, im1
 
 
 def _ssim(a: Image.Image, b: Image.Image) -> float:
@@ -113,8 +162,7 @@ def _ssim(a: Image.Image, b: Image.Image) -> float:
 
 def ssim_at_cut(src: str, t: float, dt: float = 1.0 / 30.0) -> Optional[float]:
     """SSIM кадра склейки (t) и предыдущего (t - 1/fps)."""
-    prev = _grab(src, max(0.0, t - dt))
-    cur = _grab(src, t)
+    prev, cur = _grab_pair(src, max(0.0, t - dt), t)
     if prev is None or cur is None:
         return None
     return _ssim(prev, cur)
