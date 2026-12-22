@@ -604,9 +604,9 @@ def render(req: RenderRequest, work: Path, out_file: Path, log=print) -> dict:
             amix = f"{pre}amix=inputs={len(mix)}:duration=longest:normalize=0," if len(mix) > 1 else f"{pre}anull,"
             if preserve:
                 # Голос уже нормализован в черновике: только линейный коэффициент на шинах, без второго loudnorm.
-                afilters.append(f"{amix}apad,atrim=0:{total:.3f},aresample=48000[aout]")
+                afilters.append(f"{amix}apad=whole_dur={total:.3f},atrim=0:{total:.3f},aresample=48000[aout]")
             else:
-                afilters.append(f"{amix}apad,atrim=0:{total:.3f},loudnorm=I={req.loudness}:TP=-1.5:LRA=11,"
+                afilters.append(f"{amix}apad=whole_dur={total:.3f},atrim=0:{total:.3f},loudnorm=I={req.loudness}:TP=-1.5:LRA=11,"
                                 f"aresample=48000[aout]")
             amap = ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
         else:
