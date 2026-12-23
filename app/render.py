@@ -3,8 +3,10 @@
 Проход 1: каждая сцена нормализуется в отдельный клип WxH@fps (crop / blur-фон / Ken Burns для картинок).
 Проход 2: склейка клипов с переходами xfade. Переход «съедает» хвост уходящей сцены, поэтому
           время начала каждой сцены = сумма длительностей предыдущих (агентам удобно считать).
-Проход 3: картинки-оверлеи + субтитры/плашки (ASS) + микс звука (голос, музыка с даккингом, SFX,
-          родной звук клипов) + нормализация громкости. H.264 + AAC, faststart.
+Проход 3: картинки-оверлеи + субтитры/плашки (ASS) на видео. Микс звука (голос, музыка с даккингом,
+          SFX, родной звук клипов) и нормализация громкости идут отдельным аудиопроходом в WAV,
+          затем дорожка муксится напрямую. Общий video+audio -filter_complex на ffmpeg 7.1
+          роняет пакеты голоса (дыры PTS, в том числе ~3 с lookahead loudnorm). H.264 + AAC, faststart.
 
 Быстрый проход: одна сцена, файл уже 1080x1920@30. Проход 1 не делается — блюр, субтитры и музыка
 собираются одним кодированием. Если голос уже в клипе (keep_audio и нет отдельной озвучки),
@@ -516,14 +518,24 @@ def render(req: RenderRequest, work: Path, out_file: Path, log=print) -> dict:
 
         # звук. При даккинге от клипа сайдчейн собирается до музыки; иначе порядок как раньше:
         # озвучка, музыка, SFX, родной звук.
+        # Микс пишется в WAV отдельным ffmpeg без видео в графе: на ffmpeg 7.1 общий
+        # video+audio -filter_complex даёт дыры PTS и выкидывает куски голоса.
         mix = []
         vo_label = None
         scene_labels: List[str] = []
         side_label = None
         duck_scene = scene_audio_ducking(req, segs)
+        inline_audio = any(sg.get("inline_audio") for sg in segs)
+        a_inputs: List[str] = []
+        a_idx = 0
+        if inline_audio:
+            if fast and req.scenes[0].trim_start > 0:
+                a_inputs += ["-ss", f"{req.scenes[0].trim_start:.3f}"]
+            a_inputs += ["-i", joined]
+            a_idx = 1
 
         def add_scene_audio():
-            nonlocal idx
+            nonlocal a_idx
             labels, sc = [], []
             for i, sg in enumerate(segs):
                 inline = bool(sg.get("inline_audio"))
@@ -536,10 +548,10 @@ def render(req: RenderRequest, work: Path, out_file: Path, log=print) -> dict:
                     chain = (f"[0:a]aresample=48000,aformat=channel_layouts=stereo,volume={vol:.6g},"
                              f"atrim=0:{total:.3f},asetpts=PTS-STARTPTS,apad=whole_dur={total:.3f}")
                 else:
-                    inputs.extend(["-i", sg["audio"]])
+                    a_inputs.extend(["-i", sg["audio"]])
                     d = int(starts[i] * 1000)
-                    chain = f"[{idx}:a]aresample=48000,volume={vol},adelay={d}|{d}"
-                    idx += 1
+                    chain = f"[{a_idx}:a]aresample=48000,volume={vol},adelay={d}|{d}"
+                    a_idx += 1
                 if duck_scene:
                     afilters.append(f"{chain}[saraw{i}]")
                     afilters.append(f"[saraw{i}]asplit=2[sa{i}][sasc{i}]")
@@ -559,11 +571,11 @@ def render(req: RenderRequest, work: Path, out_file: Path, log=print) -> dict:
         if duck_scene:
             scene_labels, side_label = add_scene_audio()
         if req.voiceover:
-            inputs.extend(["-i", dl.get(req.voiceover.src)])
+            a_inputs.extend(["-i", dl.get(req.voiceover.src)])
             d = int(req.voiceover.start * 1000)
-            afilters.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={req.voiceover.volume},"
+            afilters.append(f"[{a_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={req.voiceover.volume},"
                             f"adelay={d}|{d}[vo_raw]")
-            idx += 1
+            a_idx += 1
             if req.music and req.music.duck:
                 afilters.append("[vo_raw]asplit=2[vo][vo_sc]")
             else:
@@ -572,15 +584,15 @@ def render(req: RenderRequest, work: Path, out_file: Path, log=print) -> dict:
             mix.append(vo_label)
         if req.music:
             m = req.music
-            inputs.extend(["-stream_loop", "-1", "-ss", f"{m.trim_start:.3f}", "-i", dl.get(m.src)])
+            a_inputs.extend(["-stream_loop", "-1", "-ss", f"{m.trim_start:.3f}", "-i", dl.get(m.src)])
             d = int(m.start * 1000)
             fo_st = max(0.0, total - m.fade_out)
             volume = m.volume * music_lin if (preserve and abs(music_lin - 1.0) > 1e-6) else m.volume
             afilters.append(
-                f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{max(0.1, total - m.start):.3f},"
+                f"[{a_idx}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{max(0.1, total - m.start):.3f},"
                 f"asetpts=PTS-STARTPTS,volume={volume},afade=t=in:d={m.fade_in},adelay={d}|{d},"
                 f"afade=t=out:st={fo_st:.3f}:d={m.fade_out}[mus_raw]")
-            idx += 1
+            a_idx += 1
             if vo_label and m.duck:
                 afilters.append("[mus_raw][vo_sc]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=350:makeup=1[mus]")
             elif side_label and m.duck:
@@ -589,12 +601,12 @@ def render(req: RenderRequest, work: Path, out_file: Path, log=print) -> dict:
                 afilters.append("[mus_raw]anull[mus]")
             mix.append("[mus]")
         for k, fx in enumerate(req.sfx):
-            inputs.extend(["-i", dl.get(fx.src)])
+            a_inputs.extend(["-i", dl.get(fx.src)])
             d = int(fx.at * 1000)
-            afilters.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={fx.volume},"
+            afilters.append(f"[{a_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={fx.volume},"
                             f"adelay={d}|{d}[fx{k}]")
             mix.append(f"[fx{k}]")
-            idx += 1
+            a_idx += 1
         if not duck_scene:
             scene_labels, _ = add_scene_audio()
         mix.extend(scene_labels)
@@ -608,13 +620,17 @@ def render(req: RenderRequest, work: Path, out_file: Path, log=print) -> dict:
             else:
                 afilters.append(f"{amix}apad=whole_dur={total:.3f},atrim=0:{total:.3f},loudnorm=I={req.loudness}:TP=-1.5:LRA=11,"
                                 f"aresample=48000[aout]")
-            amap = ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+            mix_wav = work / "mix.wav"
+            run(["ffmpeg", "-y", *a_inputs, "-filter_complex", ";".join(afilters), "-map", "[aout]",
+                 "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", str(mix_wav)], timeout=3600)
+            inputs += ["-i", str(mix_wav)]
+            amap = ["-map", f"{idx}:a", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
         else:
             # тишина, чтобы соцсети не ругались на ролик без аудиодорожки
             inputs.extend(["-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=48000:cl=stereo"])
             amap = ["-map", f"{idx}:a", "-c:a", "aac", "-b:a", "128k"]
 
-        cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(vfilters + afilters), "-map", "[vout]", *amap,
+        cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(vfilters), "-map", "[vout]", *amap,
                *enc_args(req.quality, fps, final=True), "-t", f"{total:.3f}",
                "-movflags", "+faststart", str(out_file)]
         run(cmd, timeout=3600)

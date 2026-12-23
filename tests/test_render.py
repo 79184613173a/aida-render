@@ -1,4 +1,5 @@
 """Проверки схемы, быстрого прохода и даккинга от звука клипа."""
+import json
 import re
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ from app.models import (
     Music,
     RenderRequest,
     Scene,
+    Sfx,
 )
 from app.render import (
     _parse_loudnorm,
@@ -77,6 +79,58 @@ def _encodes(calls):
     return [c for c in calls if "libx264" in c]
 
 
+def _mixes(calls):
+    return [c for c in calls if "pcm_s16le" in c and any(str(x).endswith("mix.wav") for x in c)]
+
+
+def _audio_packets(path):
+    p = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+         "-show_entries", "packet=pts_time,duration_time", "-of", "json", path],
+        capture_output=True, text=True)
+    if p.returncode != 0:
+        raise AssertionError(p.stderr[-500:])
+    return json.loads(p.stdout).get("packets") or []
+
+
+def _decoded_audio_duration(path):
+    wav = str(path) + ".decoded.wav"
+    p = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", path,
+         "-vn", "-acodec", "pcm_s16le", wav],
+        capture_output=True, text=True)
+    if p.returncode != 0:
+        raise AssertionError(p.stderr[-500:])
+    d = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", wav],
+        capture_output=True, text=True)
+    return float(d.stdout.strip())
+
+
+def _assert_clean_audio(test, path, expected_dur, windows):
+    packets = _audio_packets(path)
+    test.assertGreater(len(packets), 8, "нет аудиопакетов")
+    gaps, stacked = [], 0
+    prev = None
+    for i, pkt in enumerate(packets):
+        pts = float(pkt.get("pts_time") or 0)
+        dur = float(pkt.get("duration_time") or 0)
+        if i > 0 and dur <= 0.0:
+            stacked += 1
+        if prev is not None:
+            delta = pts - prev
+            if delta > 0.05 or delta < 0.005:
+                gaps.append((round(prev, 3), round(pts, 3), round(delta, 3), round(dur, 4)))
+        prev = pts
+    test.assertEqual(gaps, [], f"дыры PTS в аудио: {gaps[:8]}")
+    test.assertEqual(stacked, 0, "сложенные пакеты нулевой длительности")
+    decoded = _decoded_audio_duration(path)
+    test.assertAlmostEqual(decoded, expected_dur, delta=0.1)
+    for ss, dur, freq in windows:
+        level = _rms(path, ss, dur, freq)
+        test.assertGreater(level, -40.0, f"пропал сигнал {freq} Гц на {ss}+{dur}: RMS {level}")
+
+
 def _req(**kw):
     scenes = kw.pop("scenes", None) or [Scene(src="file:///a.mp4", type="video", duration=10, keep_audio=True)]
     return RenderRequest(scenes=scenes, **kw)
@@ -91,7 +145,7 @@ class SchemaAndPolicy(unittest.TestCase):
 
     def test_version_string(self):
         text = Path("app/main.py").read_text(encoding="utf-8")
-        self.assertIn('"version": "2026-12-03.2"', text)
+        self.assertIn('"version": "2026-12-23.1"', text)
 
     def test_fast_path_only_ready_frame(self):
         info = {"width": 1080, "height": 1920, "fps": 30.0, "fps_r": 30.0,
@@ -167,12 +221,19 @@ class RenderPaths(unittest.TestCase):
             )
             res, calls, _logs = _render(req, td / "work", out)
             enc = _encodes(calls)
+            mixes = _mixes(calls)
             self.assertEqual(len(enc), 1, [c[c.index("-crf") + 1] for c in enc if "-crf" in c])
+            self.assertEqual(len(mixes), 1)
             blob = " ".join(enc[0])
+            mix = " ".join(mixes[0])
             self.assertEqual(enc[0][enc[0].index("-crf") + 1], "21")
-            self.assertIn("[mus_raw][vo_sc]sidechaincompress", blob)
-            self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11", blob)
-            self.assertNotIn("sasc", blob)
+            self.assertNotIn("[aout]", blob)
+            self.assertNotIn("loudnorm", blob)
+            self.assertIn("mix.wav", blob)
+            self.assertIn("[mus_raw][vo_sc]sidechaincompress", mix)
+            self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11", mix)
+            self.assertNotIn("sasc", mix)
+            self.assertNotIn("[0:v]", mix)
             self.assertAlmostEqual(res["duration"], 2.0, delta=0.15)
 
     def test_offsize_keeps_normalize_and_ducks_scene_audio(self):
@@ -189,13 +250,15 @@ class RenderPaths(unittest.TestCase):
             )
             res, calls, _logs = _render(req, td / "work", out)
             enc = _encodes(calls)
+            mixes = _mixes(calls)
             self.assertGreaterEqual(len(enc), 2)
-            finals = [c for c in enc if "loudnorm" in " ".join(c)]
-            self.assertEqual(len(finals), 1)
-            blob = " ".join(finals[0])
+            self.assertEqual(len(mixes), 1)
+            blob = " ".join(mixes[0])
+            self.assertIn("loudnorm", blob)
             self.assertIn("sidechaincompress", blob)
             self.assertIn("[sasc0]", blob)
             self.assertNotIn("[vo_sc]", blob)
+            self.assertTrue(all("[aout]" not in " ".join(c) for c in enc))
             self.assertAlmostEqual(res["duration"], 1.2, delta=0.15)
 
     def test_two_scenes_still_normalize(self):
@@ -279,7 +342,9 @@ class RenderPaths(unittest.TestCase):
             render_sec = time.perf_counter() - t1
 
             enc = _encodes(calls)
+            mixes = _mixes(calls)
             blob = " ".join(enc[0]) if enc else ""
+            mix = " ".join(mixes[0]) if mixes else ""
             out_loud_i, out_lra, out_tp = _lufs(out, 4, 12)
             out_all_i, out_all_lra, _out_all_tp = _lufs(out, 0, dur)
             out_loud_rms = _rms(out, 4, 12, 220)
@@ -306,9 +371,12 @@ class RenderPaths(unittest.TestCase):
             )
 
             self.assertEqual(len(enc), 1)
+            self.assertEqual(len(mixes), 1)
             self.assertEqual(enc[0][enc[0].index("-crf") + 1], "21")
             self.assertNotIn("loudnorm", blob)
-            self.assertIn("sidechaincompress", blob)
+            self.assertNotIn("loudnorm", mix)
+            self.assertNotIn("[aout]", blob)
+            self.assertIn("sidechaincompress", mix)
             self.assertIn("subtitles=", blob)
             self.assertIn("boxblur", blob)
             self.assertAlmostEqual(res["duration"], dur, delta=0.15)
@@ -325,6 +393,94 @@ class RenderPaths(unittest.TestCase):
             self.assertLess(abs(out_loud_i - (-14)), 1.5)
             self.assertLess(abs(out_loud_i - in_loud_i), 1.5)
             self.assertLess(abs(out_all_i - (-14)), 2.0)
+
+
+def shutil_which_ffmpeg():
+    from shutil import which
+    return bool(which("ffmpeg") and which("ffprobe"))
+
+
+@unittest.skipUnless(shutil_which_ffmpeg(), "ffmpeg недоступен")
+class AudioPtsIntegrity(unittest.TestCase):
+    def _clip(self, path, w, h, fps, dur, audio=False, freq=440, vol="0dB"):
+        args = ["-f", "lavfi", "-i", f"color=c=0x335577:s={w}x{h}:r={fps}:d={dur}"]
+        if audio:
+            args += ["-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration={dur}",
+                     "-filter_complex", f"[1:a]volume={vol}[a]", "-map", "0:v", "-map", "[a]",
+                     "-c:a", "aac", "-b:a", "128k"]
+        else:
+            args += ["-an"]
+        args += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-pix_fmt", "yuv420p",
+                 "-t", str(dur), str(path)]
+        _ff(*args)
+
+    def _tones(self, path, duration, marks):
+        """Тихий фон и три тональных окна, чтобы пропавший ~3 с кусок был виден по RMS."""
+        parts = []
+        labels = []
+        for i, (start, length, freq) in enumerate(marks):
+            parts.append(
+                f"sine=frequency={freq}:sample_rate=48000:duration={length},"
+                f"aformat=channel_layouts=stereo,adelay={int(start * 1000)}|{int(start * 1000)}[t{i}]")
+            labels.append(f"[t{i}]")
+        parts.append(f"anullsrc=r=48000:cl=stereo:d={duration}[bed]")
+        graph = ";".join(parts) + f";[bed]{''.join(labels)}amix=inputs={len(labels) + 1}:duration=first:normalize=0[a]"
+        _ff("-filter_complex", graph, "-map", "[a]", "-c:a", "pcm_s16le", str(path))
+
+    def test_draft_voiceover_loudnorm_keeps_audio_packets(self):
+        dur = 23.46
+        marks = [(0.5, 1.0, 440), (8.2, 1.0, 880), (17.8, 1.2, 1320)]
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src, voice, out = td / "src.mp4", td / "v.wav", td / "out.mp4"
+            self._clip(src, 360, 640, 30, dur, audio=False)
+            self._tones(voice, dur, marks)
+            req = RenderRequest(
+                width=360, height=640,
+                scenes=[Scene(src=f"file://{src}", type="video", duration=dur)],
+                voiceover=AudioTrack(src=f"file://{voice}"),
+                quality="draft",
+            )
+            res, calls, _logs = _render(req, td / "work", out)
+            mixes = _mixes(calls)
+            enc = _encodes(calls)
+            self.assertEqual(len(mixes), 1)
+            self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11", " ".join(mixes[0]))
+            self.assertTrue(all("[aout]" not in " ".join(c) and "loudnorm" not in " ".join(c) for c in enc))
+            self.assertAlmostEqual(res["duration"], dur, delta=0.15)
+            _assert_clean_audio(self, str(out), dur, [(s + 0.15, 0.6, f) for s, _l, f in marks])
+
+    def test_final_fast_path_scene_audio_ducking_keeps_audio_packets(self):
+        dur = 12.0
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src, music, sfx, out = td / "src.mp4", td / "m.wav", td / "fx.wav", td / "out.mp4"
+            self._clip(src, 1080, 1920, 30, dur, audio=True, freq=220, vol="6dB")
+            _ff("-f", "lavfi", "-i", f"sine=frequency=2000:sample_rate=48000:duration={dur}",
+                "-c:a", "pcm_s16le", str(music))
+            _ff("-f", "lavfi", "-i", "sine=frequency=1500:sample_rate=48000:duration=0.4",
+                "-c:a", "pcm_s16le", str(sfx))
+            req = RenderRequest(
+                scenes=[Scene(src=f"file://{src}", type="video", duration=dur, keep_audio=True)],
+                music=Music(src=f"file://{music}", volume=0.35, fade_in=0.1, fade_out=0.2),
+                sfx=[Sfx(src=f"file://{sfx}", at=9.4, volume=0.9)],
+                quality="final",
+            )
+            res, calls, logs = _render(req, td / "work", out)
+            enc = _encodes(calls)
+            mixes = _mixes(calls)
+            self.assertEqual(len(enc), 1)
+            self.assertEqual(len(mixes), 1)
+            mix = " ".join(mixes[0])
+            blob = " ".join(enc[0])
+            self.assertIn("sidechaincompress", mix)
+            self.assertNotIn("loudnorm", mix)
+            self.assertNotIn("[aout]", blob)
+            self.assertIn("mix.wav", blob)
+            self.assertTrue(any("микс без повторного loudnorm" in line for line in logs))
+            self.assertAlmostEqual(res["duration"], dur, delta=0.15)
+            _assert_clean_audio(self, str(out), dur, [(0.4, 0.8, 220), (5.0, 0.8, 220), (10.4, 0.6, 220)])
+            self.assertGreater(_rms(str(out), 9.45, 0.25, 1500), -40.0)
 
 
 if __name__ == "__main__":
